@@ -1,8 +1,8 @@
 # Expected output (synthetic examples, NOT platform cases)
 
-Run:
-    python3 scripts/clean.py --data examples/example_wide.csv --out-dir /tmp/out_wide
-    python3 scripts/audit.py --data examples/example_wide.csv --output-dir /tmp/out_wide
+Run (one command; audit+validate included):
+    mkdir -p /tmp/in_wide && cp examples/example_wide.csv /tmp/in_wide/
+    python3 scripts/clean.py --input /tmp/in_wide --output /tmp/out_wide
 
 example_wide.csv (7 rows): 1 exact-duplicate excess removed -> 6 rows;
 G3 missing tokens NA/? set to missing (originals in anomaly_list.csv);
@@ -21,5 +21,5 @@ are R11 business flags — retained, because they carry business meaning.
 Every run produces: cleaned.csv (_row_id+_flags), data_dictionary.md,
 field_mapping.json, cleaning_rules.md/.json, impact_report.md/.json,
 anomaly_list.csv (original value of every value-changing cell), cleaning_log.json/.md,
-report.md, profile_before/after.json, result_draft.json; then audit.py
-must report ok:true and validate_output.py must recommend ok.
+report.md, profile_before/after.json, result_draft.json, audit_report.json (ok:true), checkpoints.json,
+the 5 scripts, and result.json (status ok, every contract field filled).
