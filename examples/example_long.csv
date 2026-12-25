@@ -1,0 +1,14 @@
+sample_id,variable,value,unit
+s1,temp,20.1,C
+s2,temp,20.4,C
+s3,temp,-200,C
+s4,temp,19.8,C
+s5,temp,20.2,C
+s6,temp,20.0,C
+s7,temp,19.9,C
+s8,temp,20.3,C
+s9,temp,85.0,C
+s1,ph,7.0,pH
+s2,ph,7.1,pH
+s3,ph,,pH
+s4,ph,6.9,pH

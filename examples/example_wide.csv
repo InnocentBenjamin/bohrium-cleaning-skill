@@ -1,0 +1,8 @@
+student_id,school,sex,age,G3,absences
+001,GP,F,18,12,4
+002,GP,f,17,NA,0
+003,gp,F,16,9,2
+004,MS,M,15,?,6
+005,MS,M,15,20,1
+005,MS,M,15,20,1
+006,GP,F,150,11,3
