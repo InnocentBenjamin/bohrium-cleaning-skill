@@ -1,14 +1,17 @@
 # research-data-cleaning
 
-玻尔挑战赛北化分站第二期「科研数据清洗与处理」参赛 Skill 包（v1，
+玻尔挑战赛北化分站第二期「科研数据清洗与处理」参赛 Skill 包（v2，
 challenge-a0e888fa）。
 
-把陌生 schema 的科研表格数据清洗成可审计的完整交付：剖析数据 →
-确定性规则清洗（缺失 token/哨兵码、类型规范化、类别大小写合并、
-完全重复行删除）→ 异常值/越界/业务事件只标记不删除 →
-独立逐单元格血缘审计（静默改值即报错）→ 交付完整性校验。
-原则：不静默删改、保留原始值；缺失默认保留缺失（不插补）；
-清洗表带 `_row_id`/`_flags` 可追溯回源行。
+一条命令把陌生 schema 的科研表格数据清洗成可审计的完整交付：
+`python3 scripts/clean.py --input /input --output /app/output`
+自动发现（嵌套目录、csv/tsv/txt/json/jsonl/xlsx/sqlite）→ 剖析 →
+确定性规则 R01–R13 清洗 → 独立逐单元格血缘审计复算（静默改值即报错）
+→ 拷贝代码 → 填满全部 output_contract 字段 → 交付校验。
+任何异常都降级为 partial/no_data + limits 并仍产出契约完整的
+result.json，绝不崩溃、绝不交白卷。原则：不静默删改（删行仅完全重复
+超出份、异常/业务行删 0、删列 0，计数在 result/report 显性声明）、
+保留原始值；缺失默认保留缺失（不插补）；`_row_id`/`_flags` 可追溯。
 
 ## 结构
 
@@ -18,9 +21,9 @@ challenge-a0e888fa）。
 - `SUBMISSION.md` — 参赛说明（好任务/好作品/好效果、验证状态）
 - `scripts/_common.py` — 零依赖共享层：CSV/TSV/分号/JSON/SQLite 读取
   （utf-8/gb18030、小数逗号）、类型推断、剖析（缺失/重复/分布/哨兵候选）
-- `scripts/profile.py` — 清洗前剖析 / SQLite 列表示（多表拒绝猜测）
-- `scripts/clean.py` — 确定性清洗管线：生成清洗表、数据字典/字段映射、
-  规则表、影响报告、异常清单（保留原始值）、日志、result 骨架
+- `scripts/profile.py` — 清洗前剖析 / SQLite 列表示（多表自动选主表并记录）
+- `scripts/clean.py` — 一条命令全管线（--input/--output：发现→剖析→
+  清洗→审计→拷贝代码→填契约→校验，防崩兜底）；亦支持 --data 单文件模式
 - `scripts/audit.py` — 独立审计：行数对账、逐单元格血缘（静默改值报错）、
   impact/规则计数复算、输入 hash 核对
 - `scripts/validate_output.py` — 交付校验（文件齐全、result 字段与
@@ -36,16 +39,14 @@ python3 scripts/profile.py --self-test
 python3 scripts/clean.py --self-test
 python3 scripts/audit.py --self-test
 python3 scripts/validate_output.py --self-test
-python3 scripts/profile.py --data examples/example_wide.csv
-python3 scripts/clean.py --data examples/example_wide.csv --out-dir /tmp/out_wide
-python3 scripts/audit.py --data examples/example_wide.csv --output-dir /tmp/out_wide
-cp scripts/*.py /tmp/out_wide/
-python3 scripts/validate_output.py --output-dir /tmp/out_wide
+mkdir -p /tmp/in_wide && cp examples/example_wide.csv /tmp/in_wide/
+python3 scripts/clean.py --input /tmp/in_wide --output /tmp/out_wide
+cat /tmp/out_wide/result.json
 ```
 
-SQLite 输入：先 `profile.py --list-tables --data case.db`，按数据字典选表，
-再 `clean.py --data case.db --table <表> --out-dir /app/output`。
-Excel 不直接读：先导出 CSV 再清洗，保证数值原样。
+SQLite 多表/XLSX 多 sheet：优先题面点名的表/sheet，否则自动选最大者，
+选择与其它表名写入 warnings（绝不拒绝运行）；`--table` 可手动指定。
+XLSX 由纯标准库读取（共享字符串/内联字符串/日期样式），无需 openpyxl。
 
 ## 完整示例产出（每案例最低交付）
 

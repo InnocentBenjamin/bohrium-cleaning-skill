@@ -31,10 +31,10 @@
 |---|---|
 | 完整性 | 每案例最低完整交付：cleaned.csv + data_dictionary.md/field_mapping.json + cleaning_rules.md/.json（缺失/异常/重复规则表）+ impact_report.md/.json（行数/缺失/每列分布前后）+ anomaly_list.csv + cleaning_log.json/.md（版本/hash/参数）+ report.md + profile 前后 + audit_report.json + 五份脚本 + result.json；validate_output.py 机械判定 ok/partial/no_data |
 | 正确性 | audit.py 独立复算：行数对账（输入=清洗+删除重复）、删除行确为完全重复、逐单元格血缘（等值格式规范化或有异常清单条目，否则报错）、impact/规则计数复算、输入 sha256 核对 |
-| 消灭转录 | clean.py 一条命令生成全部产物与 result.json 骨架（output_contract 字段按名预填，null 字段在 uncertainty 中点名待填）；计数/统计全部脚本计算 |
+| 消灭转录 | clean.py 一条命令全管线（发现→剖析→清洗→审计复算→拷贝代码→填满全部 output_contract 字段→校验），result 永不为 null 字段、无需 Agent 手工补填/cp；计数/统计全部脚本计算，gain_metrics/checkpoints 留痕 |
 | 规则与决策 | R01–R13 确定性规则表 + 决策原则（缺失是信息、异常是问题、取消/退货是业务事件、删除只用于完全重复）；开关 --impute/--keep-duplicates/--no-sentinel 对应题面/字典的显式政策 |
-| 三案例适配 | Air Quality：分号+小数逗号+-200 哨兵+Date/Time 分列；Student：类别大小写合并、不臆造等级范围、二值不数值化；Online Retail+SQLite：取消单/负数量/零价/缺失客户/特殊货号只标记，ID 保字符串，多表拒绝猜测 |
-| 异常鲁棒性 | 宽/长表（长表按变量分组 IQR、形状保留）、中文列名/gb18030、全缺失/常数列保留报告、空输入 no_data 降级、0.5M 行级单遍处理（等值格式规范化聚合记日志不淹没异常清单） |
+| 三案例适配 | Air Quality：分号+小数逗号+-200 哨兵+Date/Time 分列；Student：类别大小写合并、不臆造等级范围、二值不数值化；Online Retail+SQLite：取消单/负数量/零价/缺失客户/特殊货号只标记，ID 保字符串，多表自动选主表（题面点名优先、否则最大表）并在 warnings 记录 |
+| 异常鲁棒性 | 宽/长表（长表按变量分组 IQR、形状保留）、中文列名/gb18030、全缺失/常数列保留报告、空输入 no_data、坏 case.json/嵌套目录/XLSX/编码/ragged 行容错、任何异常 partial+limits 仍产 result.json、0.5M 行级单遍处理（等值格式规范化聚合记日志不淹没异常清单） |
 | 可复现 | 五份零依赖（标准库）脚本一并交付 output；日志含工具版本/Python 版本/输入 hash/参数；合成示例带期望产出说明 |
 
 输入输出契约、规则表、精确命令序列见 SKILL.md；合成示例在
@@ -55,7 +55,7 @@ python3 scripts/audit.py --data examples/example_wide.csv --output-dir /tmp/out_
 
 已实测（2026-12-25 本地运行）：
 - 四脚本 `--self-test` 全过：profile 7 项（宽/长识别、SQLite 列表示/
-  多表拒绝猜测/抽表）；clean 21 项（Air 形分号+小数逗号+-200 哨兵+
+  多表自动选主表（题面点名优先、否则最大表）并在 warnings 记录/抽表）；clean 21 项（Air 形分号+小数逗号+-200 哨兵+
   重复删除+Time 列、Student 形大小写合并+缺失保留、Retail 形业务
   标记不删、长表形状保留+分组异常、SQLite+显式插补标记、开关生效、
   空输入 no_data、14 类产物齐全）；audit 4 项（正例通过、静默改值/
@@ -73,6 +73,14 @@ python3 scripts/audit.py --data examples/example_wide.csv --output-dir /tmp/out_
 - 边界：空文件走 no_data 报告不崩溃；中文列名保留；全缺失列保留并
   R12 报告；包内无任何真实凭据（仅占位 GITHUB_URL）。
 
+v2 追加实测（2026-12-25）：四脚本 self-test 全过（clean 新增负例：嵌套
+输入+坏 case.json+GBK+ragged+重复表头、空输入目录 partial、多表 SQLite
+自动选表、XLSX 标准库读取、仅表头 no_data 契约非 null）；三形态一条
+命令端到端（Air 嵌套目录/Student/SQLite 多表 Retail 2 万行）均 status
+ok、audit ok、22 个交付文件；负例组（空目录/坏 case/仅表头/二进制垃圾/
+zip 伪装）全部仍产 result.json+report.md 且退出码 0；50 万行零售形
+全链（含审计复算）约 29 秒。
+
 未验证 / 待确认：
 - 尚未在平台固定 3 案例真实数据上运行（本地无该数据）；SKILL.md 已
   按 Harbor 契约写明绝对路径命令序列与三案例陷阱，规则为确定性
@@ -81,5 +89,5 @@ python3 scripts/audit.py --data examples/example_wide.csv --output-dir /tmp/out_
   真实公开链接（协调员处理）；正式提交与 trace 由协调员走
   Playground CLI，本包不含凭据、不含提交动作。
 
-版本：v1（2026-12-25）。方法学复用已验证的可视化 v2 包
+版本：v2（2026-12-25，v1 得分 73 后改版：一条命令全管线+防崩兜底+输入容错+增益显性化；文件数仍 15、GitHub 不变）。方法学复用已验证的可视化 v2 包
 （make-spec/审计对齐/validate status 判定打法），适配清洗题契约。
