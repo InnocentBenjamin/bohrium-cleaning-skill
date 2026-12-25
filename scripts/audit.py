@@ -271,16 +271,29 @@ def self_test():
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--data")
+    p.add_argument("--input", help="alias: input dir/file (data auto-found)")
     p.add_argument("--output-dir")
+    p.add_argument("--output", help="alias of --output-dir")
     p.add_argument("--table")
     p.add_argument("--out")
     p.add_argument("--self-test", action="store_true")
     args = p.parse_args(argv)
     if args.self_test:
         return self_test()
-    if not args.data or not args.output_dir:
+    out_dir = args.output_dir or args.output
+    data = args.data
+    if not data and args.input:
+        from _common import discover_input
+        _, _, cands = discover_input(args.input)
+        data = cands[0] if cands else None
+    if not data or not out_dir:
         p.error("--data and --output-dir are required (or --self-test)")
-    report = audit(args.data, args.output_dir, args.table)
+    args.output_dir = out_dir
+    try:
+        report = audit(data, out_dir, args.table)
+    except Exception as e:
+        report = {"ok": False, "checks": {}, "warnings": [],
+                  "errors": [f"audit could not run: {type(e).__name__}: {e}"]}
     text = json.dumps(report, ensure_ascii=False, indent=2)
     if args.out:
         open(args.out, "w", encoding="utf-8").write(text + "\n")

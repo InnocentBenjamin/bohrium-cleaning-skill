@@ -57,6 +57,10 @@ def validate(output_dir, case_path=None):
         try:
             result = json.load(open(os.path.join(output_dir, "result.json"),
                                     encoding="utf-8"))
+            if not isinstance(result, dict):
+                check("result_json_is_object", False,
+                      "result.json is not a JSON object")
+                result = {}
         except (OSError, json.JSONDecodeError) as e:
             check("result_json_parseable", False,
                   f"result.json unparseable: {e}")
@@ -218,6 +222,8 @@ def self_test():
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--output-dir")
+    p.add_argument("--output", help="alias of --output-dir")
+    p.add_argument("--input", help="input dir: case.json auto-found inside")
     p.add_argument("--case", help="case.json for output_contract fields")
     p.add_argument("--fix-result", action="store_true",
                    help="patch result.json status/limits to match reality")
@@ -225,9 +231,16 @@ def main(argv=None):
     args = p.parse_args(argv)
     if args.self_test:
         return self_test()
-    if not args.output_dir:
-        p.error("--output-dir is required (or --self-test)")
-    report = validate(args.output_dir, args.case)
+    args.output_dir = args.output_dir or args.output or "/app/output"
+    if not args.case and args.input:
+        from _common import discover_input
+        args.case, _, _ = discover_input(args.input)
+    try:
+        report = validate(args.output_dir, args.case)
+    except Exception as e:
+        report = {"ok": False, "status_recommendation": "partial",
+                  "checks": {}, "limits": [f"validator error: {e}"],
+                  "missing_files": []}
     if report["status_recommendation"] == "partial":
         note = os.path.join(args.output_dir, "partial_note.md")
         with open(note, "w", encoding="utf-8") as f:

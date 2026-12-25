@@ -2,7 +2,7 @@
 """Profile unknown-schema research data before cleaning (stdlib only).
 
 Usage:
-    python3 profile.py --data <csv|tsv|json|db> [--table T] [--out profile.json]
+    python3 profile.py --data <csv|tsv|txt|json|jsonl|xlsx|db> [--table T] [--out profile.json]
     python3 profile.py --list-tables --data <db>
     python3 profile.py --self-test
 
@@ -61,11 +61,10 @@ def self_test():
         tables = list_sqlite_tables(db)
         check("sqlite_list_tables", [t["table"] for t in tables] == ["a", "b"]
               and tables[0]["rows"] == 2)
-        try:
-            read_table(db)  # ambiguous: must refuse to guess
-            check("sqlite_ambiguous_refused", False)
-        except ValueError:
-            check("sqlite_ambiguous_refused", True)
+        cols, rows, meta = read_table(db)  # v2: auto-pick, never refuse
+        check("sqlite_multitable_autopick_largest",
+              meta["source_table"] == "a" and len(rows) == 2
+              and "table_selection" in meta, str(meta))
         cols, rows, meta = read_table(db, "a")
         check("sqlite_extract", cols == ["x"] and len(rows) == 2
               and meta["source_table"] == "a")
@@ -90,11 +89,16 @@ def main(argv=None):
         print(json.dumps(list_sqlite_tables(args.data),
                          ensure_ascii=False, indent=2))
         return 0
-    columns, rows, meta = read_table(args.data, args.table)
+    try:
+        columns, rows, meta = read_table(args.data, args.table)
+    except Exception as e:
+        print(json.dumps({"error": f"{type(e).__name__}: {e}",
+                          "rows": 0, "columns": []}, ensure_ascii=False))
+        return 1
     prof = profile_data(columns, rows)
     prof["meta"] = {k: meta.get(k) for k in
                     ("source", "sha256", "format", "encoding", "delimiter",
-                     "source_table", "truncated_at") if meta.get(k) is not None}
+                     "source_table", "table_selection", "truncated_at") if meta.get(k) is not None}
     text = json.dumps(prof, ensure_ascii=False, indent=2)
     if args.out:
         open(args.out, "w", encoding="utf-8").write(text + "\n")

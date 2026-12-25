@@ -13,11 +13,13 @@ import os
 import re
 import sqlite3
 import statistics
+import zipfile
+import xml.etree.ElementTree as ET
 from functools import lru_cache
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta
 
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 MAX_ROWS = 2_000_000
 
 MISSING_TOKENS = {"", "na", "n/a", "nan", "null", "none", "nil", "?",
@@ -111,12 +113,15 @@ TIME_ONLY = re.compile(r"^\d{1,2}[:.]\d{2}([:.]\d{2})?$")
 
 
 def _decode(data):
-    for enc in ("utf-8-sig", "utf-8", "gb18030"):
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return data.decode("utf-16"), "utf-16"
+    for enc in ("utf-8-sig", "gb18030"):
         try:
             return data.decode(enc), enc
         except UnicodeDecodeError:
             continue
-    return data.decode("utf-8", errors="replace"), "utf-8-replace"
+    # latin-1 never fails; last resort so a stray byte cannot crash a case.
+    return data.decode("latin-1"), "latin-1-fallback"
 
 
 def list_sqlite_tables(path):
@@ -135,9 +140,138 @@ def list_sqlite_tables(path):
         con.close()
 
 
-def read_table(path, table=None):
+def _unique_columns(columns, meta):
+    """Dedupe blank/repeated headers (recorded, never silent)."""
+    out, seen = [], {}
+    for i, c in enumerate(columns):
+        name = str(c).strip() or f"column_{i+1}"
+        if name in seen:
+            seen[name] += 1
+            meta.setdefault("renamed_duplicate_headers", []).append(
+                f"{name} -> {name}_{seen[name]}")
+            name = f"{name}_{seen[name]}"
+        else:
+            seen[name] = 1
+        out.append(name)
+    return out
+
+
+def _pick_table(tables, hint=""):
+    """SQLite main-table choice that NEVER refuses: name mentioned in the
+    task/case text wins, else the largest table (rows, then columns).
+    Returns (table, how). The choice + alternatives go in meta/warnings."""
+    if hint:
+        low = hint.lower()
+        named = [t for t in tables if t["table"].lower() in low]
+        if named:
+            return max(named, key=lambda t: t["rows"])["table"], \
+                "named in task/case text"
+    best = max(tables, key=lambda t: (t["rows"], len(t["columns"])))
+    return best["table"], "largest table (rows, then columns)"
+
+
+_XL_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+_XL_R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+
+
+def _xlsx_sheets(path):
+    """Stdlib XLSX reader -> [(sheet_name, rows-as-string-lists)].
+    Handles shared/inline strings, booleans, numbers, Excel serial dates
+    in date-styled cells. No openpyxl needed."""
+    with zipfile.ZipFile(path) as z:
+        names = set(z.namelist())
+        shared = []
+        if "xl/sharedStrings.xml" in names:
+            root = ET.fromstring(z.read("xl/sharedStrings.xml"))
+            for si in root.findall(f"{_XL_NS}si"):
+                shared.append("".join(t.text or "" for t in
+                                      si.iter(f"{_XL_NS}t")))
+        date_styles = set()
+        if "xl/styles.xml" in names:
+            try:
+                st = ET.fromstring(z.read("xl/styles.xml"))
+                fmts = {int(f.get("numFmtId")): (f.get("formatCode") or "")
+                        for f in st.iter(f"{_XL_NS}numFmt")}
+                xfs = st.find(f"{_XL_NS}cellXfs")
+                if xfs is not None:
+                    for i, xf in enumerate(xfs.findall(f"{_XL_NS}xf")):
+                        fid = int(xf.get("numFmtId", 0))
+                        code = fmts.get(fid, "")
+                        if fid in range(14, 23) or fid in (27, 28, 57) or \
+                                re.search(r"[ymdhs]", code) and \
+                                not re.search(r"0\.0|#", code):
+                            date_styles.add(i)
+            except Exception:
+                pass
+        wb = ET.fromstring(z.read("xl/workbook.xml"))
+        rels = {}
+        if "xl/_rels/workbook.xml.rels" in names:
+            rr = ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))
+            for rel in rr:
+                rels[rel.get("Id")] = rel.get("Target")
+        sheets = []
+        for sh in wb.iter(f"{_XL_NS}sheet"):
+            target = rels.get(sh.get(f"{_XL_R}id"), "")
+            target = target.lstrip("/")
+            if not target.startswith("xl/"):
+                target = "xl/" + target
+            if target not in names:
+                continue
+            root = ET.fromstring(z.read(target))
+            rows = []
+            for row in root.iter(f"{_XL_NS}row"):
+                cells, width = {}, 0
+                for c in row.findall(f"{_XL_NS}c"):
+                    ref = c.get("r", "")
+                    col = 0
+                    for ch in ref:
+                        if ch.isalpha():
+                            col = col * 26 + ord(ch.upper()) - 64
+                        else:
+                            break
+                    idx = max(col - 1, 0)
+                    width = max(width, idx + 1)
+                    t = c.get("t")
+                    v = c.find(f"{_XL_NS}v")
+                    if t == "inlineStr":
+                        val = "".join(x.text or "" for x in
+                                      c.iter(f"{_XL_NS}t"))
+                    elif v is None or v.text is None:
+                        val = ""
+                    elif t == "s":
+                        i = int(float(v.text))
+                        val = shared[i] if 0 <= i < len(shared) else ""
+                    elif t == "b":
+                        val = "TRUE" if v.text in ("1", "true") else "FALSE"
+                    elif t in ("str", "e"):
+                        val = v.text
+                    else:
+                        try:
+                            num = float(v.text)
+                        except ValueError:
+                            val = v.text
+                        else:
+                            style = c.get("s")
+                            if style is not None and \
+                                    int(style) in date_styles and num > 0:
+                                dt = datetime(1899, 12, 30) + \
+                                    timedelta(days=num)
+                                val = fmt_datetime(dt)
+                            else:
+                                val = fmt_number(num)
+                    cells[idx] = val
+                rows.append([cells.get(i, "") for i in range(width)])
+                if len(rows) > MAX_ROWS:
+                    break
+            sheets.append((sh.get("name", target), rows))
+        return sheets
+
+
+def read_table(path, table=None, hint=""):
     """Return (columns, rows, meta). Rows are lists of strings, verbatim
-    (None -> ''). Supports CSV/TSV/semicolon/pipe, JSON/JSONL, SQLite."""
+    (None -> ''). Supports CSV/TSV/semicolon/pipe/TXT, JSON/JSONL, XLSX
+    (stdlib), SQLite. Multi-table SQLite / multi-sheet XLSX auto-pick the
+    main table/sheet and record the choice in meta — never refuse."""
     ext = os.path.splitext(path)[1].lower()
     meta = {"source": os.path.basename(path), "path": str(path),
             "sha256": sha256_file(path), "format": ext.lstrip(".") or "csv"}
@@ -147,13 +281,12 @@ def read_table(path, table=None):
         if not tables:
             return [], [], meta
         if table is None:
-            if len(tables) == 1:
-                table = tables[0]["table"]
-            else:
-                raise ValueError(
-                    "SQLite has multiple tables "
-                    f"{[t['table'] for t in tables]}; pass --table explicitly "
-                    "(choose from the data dictionary, never guess)")
+            table, how = _pick_table(tables, hint)
+            if len(tables) > 1:
+                meta["table_selection"] = (
+                    f"auto-picked '{table}' ({how}) from "
+                    f"{[t['table'] for t in tables]}; other tables not "
+                    "cleaned — re-run with --table to choose another")
         meta["source_table"] = table
         con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
         try:
@@ -167,54 +300,155 @@ def read_table(path, table=None):
                     break
         finally:
             con.close()
+        columns = _unique_columns(columns, meta)
+        meta.update(rows=len(rows), columns=columns)
+        return columns, rows, meta
+
+    if ext in (".xlsx", ".xlsm"):
+        sheets = _xlsx_sheets(path)
+        meta["sheets"] = [{"sheet": n, "rows": max(len(r) - 1, 0)}
+                          for n, r in sheets]
+        if not sheets:
+            return [], [], meta
+        named = [s for s in sheets if hint and s[0].lower() in hint.lower()]
+        name, all_rows = max(named or sheets, key=lambda s: len(s[1]))
+        if len(sheets) > 1:
+            meta["table_selection"] = (
+                f"auto-picked sheet '{name}' (largest/named) from "
+                f"{[s[0] for s in sheets]}")
+        meta["source_table"] = name
+        while all_rows and all(not c.strip() for c in all_rows[-1]):
+            all_rows.pop()
+        if not all_rows:
+            meta.update(rows=0, columns=[])
+            return [], [], meta
+        columns = _unique_columns(all_rows[0], meta)
+        rows = [(r + [""] * len(columns))[:len(columns)]
+                for r in all_rows[1:1 + MAX_ROWS]]
         meta.update(rows=len(rows), columns=columns)
         return columns, rows, meta
 
     with open(path, "rb") as f:
-        text, enc = _decode(f.read())
+        raw = f.read()
+    if raw[:4] == b"PK\x03\x04":
+        raise ValueError("file is a zip/xlsx archive without .xlsx "
+                         "extension; rename or export to CSV")
+    if raw[:4] == b"\xd0\xcf\x11\xe0":
+        raise ValueError("legacy .xls (OLE) not readable stdlib-only; "
+                         "export the sheet to CSV/XLSX")
+    text, enc = _decode(raw)
     meta["encoding"] = enc
-    if ext in (".json", ".jsonl"):
-        records = []
-        if ext == ".jsonl":
-            records = [json.loads(l) for l in text.splitlines() if l.strip()]
-        else:
-            data = json.loads(text)
-            records = data if isinstance(data, list) else data.get("records", [])
-        columns = []
-        for r in records:
-            for k in r:
-                if k not in columns:
-                    columns.append(k)
-        rows = [["" if r.get(c) is None else str(r.get(c, ""))
-                 for c in columns] for r in records[:MAX_ROWS]]
-        meta.update(rows=len(rows), columns=columns)
-        return columns, rows, meta
+    if ext in (".json", ".jsonl") or text.lstrip()[:1] in "[{":
+        try:
+            if ext == ".jsonl":
+                records = [json.loads(l) for l in text.splitlines()
+                           if l.strip()]
+            else:
+                data = json.loads(text)
+                if isinstance(data, list):
+                    records = data
+                elif isinstance(data, dict):
+                    lists = [v for v in data.values()
+                             if isinstance(v, list) and v and
+                             isinstance(v[0], dict)]
+                    if lists:
+                        records = max(lists, key=len)
+                    elif data and all(isinstance(v, list)
+                                      for v in data.values()):
+                        keys = list(data)
+                        n = max(len(v) for v in data.values())
+                        records = [{k: (data[k][i] if i < len(data[k])
+                                        else None) for k in keys}
+                                   for i in range(n)]
+                    else:
+                        records = [data]
+                else:
+                    records = [{"value": data}]
+            if records and not isinstance(records[0], dict):
+                records = [{"value": r} for r in records]
+            columns = []
+            for r in records:
+                if isinstance(r, dict):
+                    for k in r:
+                        if k not in columns:
+                            columns.append(k)
+            def cell(v):
+                if v is None:
+                    return ""
+                if isinstance(v, (dict, list)):
+                    return json.dumps(v, ensure_ascii=False)
+                return str(v)
+            rows = [[cell(r.get(c)) if isinstance(r, dict) else ""
+                     for c in columns] for r in records[:MAX_ROWS]]
+            columns = _unique_columns(columns, meta)
+            meta.update(rows=len(rows), columns=columns)
+            return columns, rows, meta
+        except (json.JSONDecodeError, ValueError):
+            if ext in (".json", ".jsonl"):
+                raise
+            meta["json_parse_failed_fell_back_to_delimited"] = True
 
-    # Delimited text: sniff delimiter from the header line.
-    first = text.splitlines()[0] if text.splitlines() else ""
-    delim = max([",", ";", "\t", "|"], key=lambda d: first.count(d))
-    if first.count(delim) == 0:
+    # Delimited text: sniff delimiter from the first non-empty lines.
+    lines = [l for l in text.splitlines() if l.strip()][:5]
+    delim = max([",", ";", "\t", "|"], key=lambda d: sum(
+        l.count(d) for l in lines))
+    if not lines or sum(l.count(delim) for l in lines) == 0:
         delim = ","
     meta["delimiter"] = delim
     reader = csv.reader(io.StringIO(text), delimiter=delim)
     all_rows = [r for r in reader]
-    # Drop fully-empty trailing lines only; keep interior blanks as rows.
     while all_rows and all(not c.strip() for c in all_rows[-1]):
         all_rows.pop()
     if not all_rows:
         meta.update(rows=0, columns=[])
         return [], [], meta
-    columns = [c.strip() for c in all_rows[0]]
-    rows = []
+    columns = _unique_columns(all_rows[0], meta)
+    rows, ragged = [], 0
     for r in all_rows[1:]:
-        if len(r) < len(columns):
-            r = r + [""] * (len(columns) - len(r))
-        rows.append(r[:len(columns)])
+        if len(r) != len(columns):
+            ragged += 1
+            r = (r + [""] * len(columns))[:len(columns)]
+        rows.append(r)
         if len(rows) >= MAX_ROWS:
             meta["truncated_at"] = MAX_ROWS
             break
+    if ragged:
+        meta["ragged_rows_padded_or_truncated"] = ragged
     meta.update(rows=len(rows), columns=columns)
     return columns, rows, meta
+
+
+DATA_EXTS = (".csv", ".tsv", ".txt", ".dat", ".json", ".jsonl", ".xlsx",
+             ".xlsm", ".db", ".sqlite", ".sqlite3")
+
+
+def discover_input(input_dir):
+    """Recursively find case.json / task.md / data candidates under a
+    directory (nested OK). Data ranked: mentioned-extension first is the
+    caller's job; here largest plausible data file first, case/task and
+    obvious non-data names excluded."""
+    case_path = task_path = None
+    candidates = []
+    if os.path.isfile(input_dir):
+        return None, None, [input_dir]
+    for root, dirs, files in os.walk(input_dir):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        for name in sorted(files):
+            path = os.path.join(root, name)
+            low = name.lower()
+            if low == "case.json" and case_path is None:
+                case_path = path
+            elif low == "task.md" and task_path is None:
+                task_path = path
+            elif low.endswith(DATA_EXTS) and low not in (
+                    "result.json", "profile.json", "impact.json"):
+                try:
+                    size = os.path.getsize(path)
+                except OSError:
+                    size = 0
+                candidates.append((path, size))
+    candidates.sort(key=lambda x: -x[1])
+    return case_path, task_path, [p for p, _ in candidates]
 
 
 def quantile(sorted_vals, q):
@@ -356,22 +590,51 @@ def profile_data(columns, rows):
                 for c, hits in sentinel_columns(columns, rows, kinds).items()}}
 
 
+def load_case(case_path):
+    """case.json dict, or {} on missing/bad JSON (never crash on it)."""
+    if not case_path:
+        return {}
+    try:
+        with open(case_path, "rb") as f:
+            text, _ = _decode(f.read())
+        case = json.loads(text)
+        return case if isinstance(case, dict) else {"case": case}
+    except Exception:
+        return {}
+
+
+def case_id_of(case, fallback="unknown"):
+    for key in ("case_id", "id", "caseId", "name"):
+        if isinstance(case, dict) and case.get(key):
+            return str(case[key])
+    if isinstance(case, dict):
+        for v in case.values():
+            if isinstance(v, dict):
+                got = case_id_of(v, "")
+                if got:
+                    return got
+    return fallback
+
+
 def contract_fields(case_path):
-    """output_contract field names from case.json (all known shapes)."""
+    """output_contract field names from case.json (all known shapes).
+    Bad/missing case.json -> ([], {}); caller degrades, never crashes."""
     if not case_path:
         return [], {}
-    with open(case_path, encoding="utf-8") as f:
-        case = json.load(f)
-    contract = case.get("output_contract") or {}
+    case = load_case(case_path)
+    contract = case.get("output_contract") or case.get("contract") or {}
     fields = []
     if isinstance(contract, dict):
-        raw = contract.get("fields") or contract.get("required_fields")
+        raw = contract.get("fields") or contract.get("required_fields") \
+            or contract.get("required")
         if isinstance(raw, list):
-            fields = [str(x.get("name", x)) if isinstance(x, dict) else str(x)
-                      for x in raw]
+            fields = [str(x.get("name") or x.get("field") or x)
+                      if isinstance(x, dict) else str(x) for x in raw]
         else:
-            fields = list(contract.keys())
+            fields = [k for k in contract
+                      if k not in ("type", "description", "format")]
     elif isinstance(contract, list):
-        fields = [str(x.get("name", x)) if isinstance(x, dict) else str(x)
-                  for x in contract]
-    return fields, case
+        fields = [str(x.get("name") or x.get("field") or x)
+                  if isinstance(x, dict) else str(x) for x in contract]
+    # Dedupe, keep order.
+    return list(dict.fromkeys(fields)), case
