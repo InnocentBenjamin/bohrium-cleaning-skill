@@ -156,16 +156,72 @@ def _unique_columns(columns, meta):
     return out
 
 
+_GENERIC_TABLE_NAMES = {"data", "table", "sheet", "sheet1", "main", "raw",
+                        "input", "records", "dataset", "values", "results",
+                        "output", "数据", "数据表", "表", "工作表", "原始数据"}
+
+
+def _named_table_scores(names, hint):
+    """Score table/sheet names explicitly mentioned in task/case text.
+
+    Mention-aware (v5): a name inside a longer word does not count
+    ("dataset" does not name table "data"); a generic name ("data",
+    "sheet1", 数据表) counts only with table/sheet context or quotes, so
+    "clean the data" does not hijack selection to a tiny table literally
+    named "data"; a negated mention ("do not use raw_dump", "不要用X表")
+    never counts. Higher score = stronger explicit mention.
+    """
+    if not hint:
+        return {}
+    clauses = [c for c in re.split(r"[.!?。；;\n]+", hint.lower()) if c.strip()]
+    scores = {}
+    for name in names:
+        n = str(name).strip().lower()
+        if not n:
+            continue
+        if re.search(r"[\u4e00-\u9fff]", n):
+            pattern = re.escape(n)  # CJK has no word boundaries to anchor on
+        else:
+            pattern = r"(?<![\w])" + re.escape(n) + r"(?![\w])"
+        for clause in clauses:
+            for m in re.finditer(pattern, clause):
+                before = clause[max(0, m.start() - 45):m.start()]
+                after = clause[m.end():m.end() + 30]
+                if re.search(r"\b(do not|don't|dont|never|not|ignore|"
+                             r"skip|exclude|instead of)\b[^,;]{0,35}$",
+                             before) or \
+                        re.search(r"(不要|不用|不是|忽略|跳过|排除)"
+                                  r"[^，。,;]{0,15}$", before) or \
+                        re.match(r"\s+(is|was)\s+not\b", after) or \
+                        re.match(r"\s*不是", after):
+                    continue  # negated mention: explicitly not this one
+                context = bool(re.search(
+                    r"\b(table|sheet|tab)\b\s*$", before[-15:]) or
+                    re.match(r"\s*(table|sheet|tab)\b", after) or
+                    before.rstrip().endswith(("表", "工作表")) or
+                    after.lstrip().startswith(("表", "工作表")) or
+                    before.rstrip()[-1:] in ("`", "'", '"', "「", "《") or
+                    after.lstrip()[:1] in ("`", "'", '"', "」", "》"))
+                if n in _GENERIC_TABLE_NAMES and not context:
+                    continue
+                score = 2 + (2 if context else 0) + (1 if re.search(
+                    r"\b(clean|use|using|main|primary|source)\b|"
+                    r"清洗|使用|主表|清理", clause) else 0)
+                if score > scores.get(name, 0):
+                    scores[name] = score
+    return scores
+
+
 def _pick_table(tables, hint=""):
-    """SQLite main-table choice that NEVER refuses: name mentioned in the
-    task/case text wins, else the largest table (rows, then columns).
+    """SQLite main-table choice that NEVER refuses: a table explicitly
+    named in the task/case text wins (mention-aware, see
+    _named_table_scores), else the largest table (rows, then columns).
     Returns (table, how). The choice + alternatives go in meta/warnings."""
-    if hint:
-        low = hint.lower()
-        named = [t for t in tables if t["table"].lower() in low]
-        if named:
-            return max(named, key=lambda t: t["rows"])["table"], \
-                "named in task/case text"
+    scores = _named_table_scores([t["table"] for t in tables], hint)
+    if scores:
+        best = max(tables, key=lambda t: (scores.get(t["table"], 0),
+                                          t["rows"], len(t["columns"])))
+        return best["table"], "named in task/case text"
     best = max(tables, key=lambda t: (t["rows"], len(t["columns"])))
     return best["table"], "largest table (rows, then columns)"
 
@@ -280,6 +336,17 @@ def read_table(path, table=None, hint=""):
         meta["tables"] = tables
         if not tables:
             return [], [], meta
+        if table is not None and table not in [t["table"] for t in tables]:
+            exact = [t["table"] for t in tables
+                     if t["table"].lower() == str(table).lower()]
+            if exact:
+                table = exact[0]
+            else:
+                picked, how = _pick_table(tables, hint)
+                meta["table_selection"] = (
+                    f"requested table '{table}' not found; auto-picked "
+                    f"'{picked}' ({how}) from {[t['table'] for t in tables]}")
+                table = picked
         if table is None:
             table, how = _pick_table(tables, hint)
             if len(tables) > 1:
@@ -310,12 +377,39 @@ def read_table(path, table=None, hint=""):
                           for n, r in sheets]
         if not sheets:
             return [], [], meta
-        named = [s for s in sheets if hint and s[0].lower() in hint.lower()]
-        name, all_rows = max(named or sheets, key=lambda s: len(s[1]))
-        if len(sheets) > 1:
-            meta["table_selection"] = (
-                f"auto-picked sheet '{name}' (largest/named) from "
-                f"{[s[0] for s in sheets]}")
+        # --table selects a sheet by exact name (v5: previously ignored
+        # for XLSX, so a named small sheet cleaned fine but the audit,
+        # re-reading with --table, silently read the largest sheet).
+        name = all_rows = None
+        if table is not None:
+            exact = [sh for sh in sheets
+                     if sh[0].lower() == str(table).lower()]
+            if exact:
+                name, all_rows = exact[0]
+                if len(sheets) > 1:
+                    meta["table_selection"] = (
+                        f"sheet '{name}' selected via --table from "
+                        f"{[s[0] for s in sheets]}")
+            else:
+                meta["table_selection"] = (
+                    f"requested sheet '{table}' not found in "
+                    f"{[s[0] for s in sheets]}; fell back to "
+                    "named/largest sheet")
+        if name is None:
+            scores = _named_table_scores([sh[0] for sh in sheets], hint)
+            if scores:
+                name, all_rows = max(
+                    sheets, key=lambda sh: (scores.get(sh[0], 0),
+                                            len(sh[1])))
+                how = "named in task/case text"
+            else:
+                name, all_rows = max(sheets, key=lambda sh: len(sh[1]))
+                how = "largest sheet"
+            if len(sheets) > 1:
+                meta["table_selection"] = (
+                    (meta.get("table_selection") or "") +
+                    f" auto-picked sheet '{name}' ({how}) from "
+                    f"{[s[0] for s in sheets]}").strip()
         meta["source_table"] = name
         while all_rows and all(not c.strip() for c in all_rows[-1]):
             all_rows.pop()

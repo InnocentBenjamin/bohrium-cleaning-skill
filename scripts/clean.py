@@ -401,7 +401,10 @@ def impact_dict(columns, result):
         per_col[m["original"]] = entry
     return {
         "rows_before": before["rows"], "rows_after": after["rows"],
-        "rows_removed_duplicate_excess": len(result["dup_rows"]),
+        # Rows actually removed (0 when duplicates are kept by policy);
+        # dup_rows found is duplicate_excess_before. Counting kept
+        # duplicates as removed broke audit row reconciliation (v5).
+        "rows_removed_duplicate_excess": before["rows"] - after["rows"],
         "columns_before": len(columns), "columns_after": len(columns),
         "missing_total_before": before["missing_total"],
         "missing_total_after": after["missing_total"],
@@ -1327,6 +1330,85 @@ def self_test():
                  ("none", False, False))):
             check(name, _policy_from_text(text) == want,
                   str(_policy_from_text(text)))
+
+        # 14. v5: explicit selection honoured + audit reconciliation.
+        # Kept duplicates are not "removed": impact must reconcile.
+        impact14 = run(p, os.path.join(tmp, "o14"), keep_duplicates=True)
+        check("keep_duplicates_removed_zero",
+              impact14["rows_after"] == impact14["rows_before"]
+              and impact14["rows_removed_duplicate_excess"] == 0
+              and impact14["duplicate_excess_before"] >= 1, str(impact14))
+        # Two-sheet XLSX: --table and a named small sheet must win over
+        # the largest sheet, and the full pipeline audit must agree.
+        def _sheet(rows):
+            out = ['<?xml version="1.0"?><worksheet xmlns="http://schemas.'
+                   'openxmlformats.org/spreadsheetml/2006/main"><sheetData>']
+            for ri, row in enumerate(rows, 1):
+                out.append(f'<row r="{ri}">')
+                for ci, val in enumerate(row):
+                    col = chr(65 + ci)
+                    if isinstance(val, (int, float)):
+                        out.append(f'<c r="{col}{ri}"><v>{val}</v></c>')
+                    else:
+                        out.append(f'<c r="{col}{ri}" t="inlineStr"><is>'
+                                   f'<t>{val}</t></is></c>')
+                out.append("</row>")
+            return "".join(out) + "</sheetData></worksheet>"
+        xlsx14 = os.path.join(tmp, "book14.xlsx")
+        with _zf.ZipFile(xlsx14, "w") as z:
+            z.writestr("xl/workbook.xml",
+                       '<?xml version="1.0"?><workbook xmlns="http://'
+                       'schemas.openxmlformats.org/spreadsheetml/2006/main"'
+                       ' xmlns:r="http://schemas.openxmlformats.org/'
+                       'officeDocument/2006/relationships"><sheets>'
+                       '<sheet name="raw_dump" sheetId="1" r:id="rId1"/>'
+                       '<sheet name="clean_me" sheetId="2" r:id="rId2"/>'
+                       '</sheets></workbook>')
+            z.writestr("xl/_rels/workbook.xml.rels",
+                       '<?xml version="1.0"?><Relationships xmlns="http://'
+                       'schemas.openxmlformats.org/package/2006/'
+                       'relationships">'
+                       '<Relationship Id="rId1" Type="x" '
+                       'Target="worksheets/sheet1.xml"/>'
+                       '<Relationship Id="rId2" Type="x" '
+                       'Target="worksheets/sheet2.xml"/></Relationships>')
+            z.writestr("xl/worksheets/sheet1.xml",
+                       _sheet([["a", "b"]] + [[i, i * 2] for i in range(10)]))
+            z.writestr("xl/worksheets/sheet2.xml",
+                       _sheet([["x", "y"], ["p", 1], ["q", 2]]))
+        impact14b = run(xlsx14, os.path.join(tmp, "o14b"), table="clean_me")
+        check("xlsx_table_flag_honoured",
+              impact14b["source_table"] == "clean_me"
+              and impact14b["rows_after"] == 2, str(impact14b))
+        inp14 = os.path.join(tmp, "in14")
+        os.makedirs(inp14)
+        shutil.copy(xlsx14, os.path.join(inp14, "book14.xlsx"))
+        open(os.path.join(inp14, "task.md"), "w").write(
+            "Clean the clean_me sheet. Do not use raw_dump.")
+        json.dump({"case_id": "c14", "output_contract": {"fields": [
+            {"name": "summary"}, {"name": "imputed_cells"}]}},
+            open(os.path.join(inp14, "case.json"), "w"))
+        res14 = run_pipeline(inp14, os.path.join(tmp, "o14c"))
+        check("xlsx_named_small_sheet_audit_ok",
+              res14["status"] == "ok" and res14["audit_ok"] is True
+              and res14["imputed_cells"] == 0, str(res14.get("limits")))
+        # Generic table name must not hijack SQLite selection.
+        db14 = os.path.join(tmp, "generic.db")
+        con = sqlite3.connect(db14)
+        con.execute("CREATE TABLE data (a TEXT)")
+        con.execute("INSERT INTO data VALUES ('only')")
+        con.execute("CREATE TABLE measurements (a TEXT, b REAL)")
+        con.executemany("INSERT INTO measurements VALUES (?,?)",
+                        [("x", 1), ("y", 2), ("z", 3)])
+        con.commit(); con.close()
+        impact14d = run(db14, os.path.join(tmp, "o14d"),
+                        hint="Clean the data.")
+        check("sqlite_generic_name_no_hijack",
+              impact14d["source_table"] == "measurements", str(impact14d))
+        impact14e = run(db14, os.path.join(tmp, "o14e"),
+                        hint="Clean the data table.")
+        check("sqlite_generic_name_with_context",
+              impact14e["source_table"] == "data", str(impact14e))
 
     total_note = "all" if not failures else f"failures={failures}"
     print(f"self-test: {total_note} checks behaved as expected")
