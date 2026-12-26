@@ -89,7 +89,14 @@ zip 伪装）全部仍产 result.json+report.md 且退出码 0；50 万行零售
   真实公开链接（协调员处理）；正式提交与 trace 由协调员走
   Playground CLI，本包不含凭据、不含提交动作。
 
-版本：v4（2026-12-26，定点修政策误触发：政策检测改为分句+否定感知
+版本：v5（2026-12-26，在 v4 政策修复之上定点修显式选择与审计对账：
+保留重复时 impact 的 removed 计数改为实际删除行数（此前把保留的重复
+计为已删除，审计行数对账必挂、status 被降 partial）；XLSX 的 --table
+真正按表名选 sheet（此前被忽略，题面点名小表时清洗与审计读的不是
+同一张表）；SQLite/XLSX 点名匹配改为提及感知——通用表名 data 需有
+table/sheet 上下文才算点名（"clean the data" 不再劫持到名为 data 的
+小表）、否定提及（do not use X）不算点名、子串不算点名；clean 自检
+新增 5 项，文件数仍 15、GitHub 不变）。v4（2026-12-26，定点修政策误触发：政策检测改为分句+否定感知
 ——case.json 契约字段名 imputed_cells、"报告插补数量"等提及不再误触发
 插补，"do not impute/不要插补/保留缺失"等否定政策优先于肯定提及，
 "do not keep duplicates"不再误判保留重复，"model"不再误判众数，

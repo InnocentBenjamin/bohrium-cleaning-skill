@@ -3,7 +3,7 @@ name: research-data-cleaning
 description: Clean unknown-schema research tabular data (CSV/TSV/TXT/JSON/JSONL/XLSX/SQLite, wide or long, nested input dirs) into an auditable delivery in two steps - ONE deterministic baseline command (cleaned table with _row_id/_flags traceability, data dictionary/field mapping, R01-R13 rule table, before/after impact, anomaly list preserving every original value, independent cell-level audit recomputation, contract-complete result.json), then a MANDATORY case-specific refinement check against task.md before finishing. Use when asked to clean, tidy, validate, or quality-check research data, handle missing values/sentinel codes/outliers/duplicates, or prepare data for analysis. Never silently deletes or modifies values; missing stays missing and outliers/business events are flagged, not removed, unless explicitly instructed. Always writes result.json, degrading to partial/no_data with limits instead of crashing.
 ---
 
-# Research Data Cleaning (v4, baseline command + mandatory refinement check)
+# Research Data Cleaning (v5, baseline command + mandatory refinement check)
 
 ## STEP 1 — baseline: run this one command first, before reading anything else
 
@@ -142,9 +142,11 @@ reserved for provably redundant exact duplicates.
 ## Input tolerance (degrade, never crash)
 
 Nested dirs; CSV/TSV/semicolon/pipe/TXT (delimiter sniffed, decimal commas),
-JSON/JSONL (array/columnar/nested records), XLSX (stdlib reader, largest or
-task-named sheet), SQLite (task-named table else largest — choice + other
-tables recorded in warnings, never refused); utf-8/gb18030/utf-16/latin-1,
+JSON/JSONL (array/columnar/nested records), XLSX (stdlib reader, `--table`
+selects a sheet by exact name, else task-named sheet, else largest),
+SQLite (task-named table else largest — mention-aware: generic names like
+`data` need table/sheet context, negated mentions never count; choice +
+other tables recorded in warnings, never refused); utf-8/gb18030/utf-16/latin-1,
 Chinese column names; ragged rows padded/truncated+counted; duplicate/blank
 headers renamed+recorded; bad/missing case.json tolerated (case_id
 `unknown`, contract still filled from data); unreadable candidates skipped
@@ -193,5 +195,6 @@ UTF-8 text files (this package: 15), no credentials.
 
 Self-check: `python3 scripts/clean.py --self-test` (incl. negative cases:
 nested input, bad case.json, empty input, multi-table SQLite, XLSX,
-header-only, negated/mention-only policy text) and likewise `profile.py` / `audit.py` / `validate_output.py`
+header-only, negated/mention-only policy text, kept-duplicate
+reconciliation, XLSX `--table`/named small sheet, generic table names) and likewise `profile.py` / `audit.py` / `validate_output.py`
 `--self-test` — all must pass. Examples are synthetic, labelled as such.
