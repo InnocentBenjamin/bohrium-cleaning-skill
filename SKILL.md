@@ -1,27 +1,30 @@
 ---
 name: research-data-cleaning
-description: Clean unknown-schema research tabular data (CSV/TSV/TXT/JSON/JSONL/XLSX/SQLite, wide or long, nested input dirs) into an auditable delivery in ONE deterministic command - cleaned table with _row_id/_flags traceability, data dictionary/field mapping, R01-R13 rule table, before/after impact, anomaly list preserving every original value, independent cell-level audit recomputation, and a contract-complete result.json. Use when asked to clean, tidy, validate, or quality-check research data, handle missing values/sentinel codes/outliers/duplicates, or prepare data for analysis. Never silently deletes or modifies values; missing stays missing and outliers/business events are flagged, not removed, unless explicitly instructed. Always writes result.json, degrading to partial/no_data with limits instead of crashing.
+description: Clean unknown-schema research tabular data (CSV/TSV/TXT/JSON/JSONL/XLSX/SQLite, wide or long, nested input dirs) into an auditable delivery in two steps - ONE deterministic baseline command (cleaned table with _row_id/_flags traceability, data dictionary/field mapping, R01-R13 rule table, before/after impact, anomaly list preserving every original value, independent cell-level audit recomputation, contract-complete result.json), then a MANDATORY case-specific refinement check against task.md before finishing. Use when asked to clean, tidy, validate, or quality-check research data, handle missing values/sentinel codes/outliers/duplicates, or prepare data for analysis. Never silently deletes or modifies values; missing stays missing and outliers/business events are flagged, not removed, unless explicitly instructed. Always writes result.json, degrading to partial/no_data with limits instead of crashing.
 ---
 
-# Research Data Cleaning (v2, one command, crash-proof)
+# Research Data Cleaning (v3, baseline command + mandatory refinement check)
 
-## FIRST ACTION — run this one command, before reading anything else
+## STEP 1 — baseline: run this one command first, before reading anything else
 
 ```bash
 mkdir -p /app/work /app/output
 python3 /skills/weekly-skill/scripts/clean.py --input /input --output /app/output || python3 /app/submission/scripts/clean.py --input /input --output /app/output
 cat /app/output/result.json
+cp -r /app/output /app/work/baseline_output
 ```
 
-That is the whole job. The pipeline auto-discovers `case.json`/`task.md`/data
-anywhere under `/input` (nested dirs OK; csv/tsv/txt/json/jsonl/xlsx/sqlite),
-then profile → clean (R01–R13) → independent audit recomputation → copy code →
-fill **every** `output_contract` field → validate, and **always** writes
+This is the safety floor, **not the finished job**. The pipeline
+auto-discovers `case.json`/`task.md`/data anywhere under `/input` (nested
+dirs OK; csv/tsv/txt/json/jsonl/xlsx/sqlite), then profile → clean
+(R01–R13) → independent audit recomputation → copy code → fill **every**
+`output_contract` field → validate, and **always** writes
 `/app/output/result.json` with `case_id` + all contract fields — even on
 bad/empty input (`status: partial|no_data`, reason in `limits`, nothing
-fabricated). It exits 0 whenever result.json exists. Reply using only
-result.json/report.md; never hand-compute, hand-copy, or edit any number,
-and never edit the audit to pass.
+fabricated). It exits 0 whenever result.json exists. From here on: never
+hand-compute or edit any number, and never edit the audit to pass — every
+fix goes through a script re-run (Step 2), and you never end worse than
+the baseline snapshot.
 
 **If both script paths are missing**, find it:
 `find / -name clean.py -path "*scripts*" 2>/dev/null | head` and run that
@@ -32,11 +35,63 @@ contract field (`"not_reported"` or sensible empty), `files:["result.json"]`,
 `limits:["<exact error>"]`, plus a short `report.md`. Never finish without
 result.json. Never fabricate a cleaned table.
 
-Only deviate from defaults when task.md/data dictionary explicitly says so
-(the pipeline already reads explicit impute/keep-duplicates wording; for
-anything else re-run `--data <file> --out-dir /app/output --case
-/input/case.json [--impute median|mode] [--keep-duplicates] [--no-sentinel]
-[--table T]`, then audit+validate — see scripts' `--help`).
+## STEP 2 — mandatory refinement check (never skip; baseline ≠ done)
+
+The baseline is generic: its policy detection is keyword-based and its
+contract fill is heuristic, so it can be confidently wrong for this case
+(e.g. task text "do not impute / 不要插补" still contains the impute
+keyword). Read `task.md` (`find /input -name task.md`), then check
+result.json `warnings`/`uncertainty`/`limits`/`rule_counts`, `report.md`,
+and the head of `data_dictionary.md`/`anomaly_list.csv` against five
+questions, and write the verdicts down before replying:
+
+1. **Policy match** — what task.md/dictionary explicitly requires
+   (impute or not, keep duplicates or not, sentinel handling, named
+   file/table/sheet) vs what actually ran (`imputed_cells`, R07 count,
+   `sources`, table-selection warning). Negated wording ("do not
+   impute", "不要插补/保留缺失") means `imputed_cells` must be 0 — trust
+   the task text over the keyword detection.
+2. **Source match** — the file/table/sheet in `sources` is the one the
+   task names; a "largest table chosen" warning is only acceptable if
+   the task names none.
+3. **Heuristic fields** — every contract field listed in `uncertainty`
+   as heuristic-filled semantically matches report.md. Text fields
+   (summary/method/assumptions/limits) may be rewritten case-specifically;
+   numeric fields are never hand-edited.
+4. **Rule sanity** — the largest `rule_counts` and anomaly head make
+   sense for this data: sentinel columns plausible, R06 merges are
+   case-only (not distinct levels), outliers/business events flagged
+   not deleted, missing-cell jump explained, dictionary units/shape
+   match the task (no invented units, long stays long).
+5. **Status honesty** — `ok` only if `audit_ok: true` and validation
+   ok; a `partial` whose limits are fixable by a flag below is not
+   finished yet.
+
+**If any check fails and a flag fixes it**, re-run deterministically
+(never patch numbers by hand), then re-audit and re-validate:
+
+```bash
+S=/skills/weekly-skill/scripts  # or the path that worked in Step 1
+python3 $S/clean.py --data <chosen-file> --out-dir /app/output --case <case.json> [--impute none|median|mode] [--keep-duplicates] [--no-sentinel] [--table T]
+python3 $S/audit.py --data <chosen-file> --output-dir /app/output --out /app/output/audit_report.json [--table T]
+cp $S/*.py /app/output/ && rm -f /app/output/checkpoints.json
+python3 -c "import json,os; o='/app/output'; r=json.load(open(o+'/result.json')); a=json.load(open(o+'/audit_report.json')); r['audit_ok']=a.get('ok'); r['warnings']=list(r.get('warnings') or [])+list(a.get('warnings') or []); r['files']=sorted(set(os.listdir(o))|{'result.json'}); json.dump(r,open(o+'/result.json','w'),ensure_ascii=False,indent=2)"
+python3 $S/validate_output.py --output-dir /app/output --case <case.json> --fix-result
+```
+
+If the re-run's audit/validate is worse than the baseline, restore it
+(`rm -rf /app/output && cp -r /app/work/baseline_output /app/output`)
+and say so in `limits`/reply — the baseline is the floor.
+
+**Whether or not you re-ran**, finish by appending a short
+`## Case-specific check (step 2)` section to `/app/output/report.md`:
+the task policy you found, source/table confirmation, what the top
+rules mean for this dataset, and heuristic-field verdicts — numbers
+copied verbatim from result.json only, none computed by you. Then
+re-run `validate_output.py --output-dir /app/output --case <case.json>`
+and confirm it still passes before replying. Reply from
+result.json/report.md, stating the Step-2 verdict (all-pass, or what
+you re-ran and why).
 
 ## Hard rules (enforced by the scripts, not aspirational)
 
