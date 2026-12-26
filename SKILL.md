@@ -3,7 +3,7 @@ name: research-data-cleaning
 description: Clean unknown-schema research tabular data (CSV/TSV/TXT/JSON/JSONL/XLSX/SQLite, wide or long, nested input dirs) into an auditable delivery in two steps - ONE deterministic baseline command (cleaned table with _row_id/_flags traceability, data dictionary/field mapping, R01-R13 rule table, before/after impact, anomaly list preserving every original value, independent cell-level audit recomputation, contract-complete result.json), then a MANDATORY case-specific refinement check against task.md before finishing. Use when asked to clean, tidy, validate, or quality-check research data, handle missing values/sentinel codes/outliers/duplicates, or prepare data for analysis. Never silently deletes or modifies values; missing stays missing and outliers/business events are flagged, not removed, unless explicitly instructed. Always writes result.json, degrading to partial/no_data with limits instead of crashing.
 ---
 
-# Research Data Cleaning (v3, baseline command + mandatory refinement check)
+# Research Data Cleaning (v4, baseline command + mandatory refinement check)
 
 ## STEP 1 — baseline: run this one command first, before reading anything else
 
@@ -37,10 +37,11 @@ result.json. Never fabricate a cleaned table.
 
 ## STEP 2 — mandatory refinement check (never skip; baseline ≠ done)
 
-The baseline is generic: its policy detection is keyword-based and its
-contract fill is heuristic, so it can be confidently wrong for this case
-(e.g. task text "do not impute / 不要插补" still contains the impute
-keyword). Read `task.md` (`find /input -name task.md`), then check
+The baseline is generic: its policy detection is clause- and
+negation-aware (contract field names like `imputed_cells` and reporting
+mentions do not trigger imputation; "do not impute / 不要插补" and other
+explicit negations win over positive mentions) but still heuristic, and
+its contract fill is heuristic, so it can still be wrong for this case. Read `task.md` (`find /input -name task.md`), then check
 result.json `warnings`/`uncertainty`/`limits`/`rule_counts`, `report.md`,
 and the head of `data_dictionary.md`/`anomaly_list.csv` against five
 questions, and write the verdicts down before replying:
@@ -192,5 +193,5 @@ UTF-8 text files (this package: 15), no credentials.
 
 Self-check: `python3 scripts/clean.py --self-test` (incl. negative cases:
 nested input, bad case.json, empty input, multi-table SQLite, XLSX,
-header-only) and likewise `profile.py` / `audit.py` / `validate_output.py`
+header-only, negated/mention-only policy text) and likewise `profile.py` / `audit.py` / `validate_output.py`
 `--self-test` — all must pass. Examples are synthetic, labelled as such.
