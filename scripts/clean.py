@@ -850,15 +850,110 @@ def _write_fallback(out_dir, case_path, error, status="partial"):
 
 
 def _policy_from_text(text):
-    """Explicit task policy only; defaults stay safe (no imputation)."""
+    """Explicit task policy only; defaults stay safe (no imputation).
+
+    Mention- and negation-aware (v4): the hint text includes case.json,
+    whose output_contract field names (e.g. "imputed_cells") and reporting
+    phrases ("report how many cells were imputed") are mentions, not
+    instructions, and negated policy ("do not impute", "不要插补",
+    "do not keep duplicates") must never invert into its opposite.
+    Returns (impute, keep_duplicates, use_sentinel). An explicit negation
+    wins over a positive mention: missing-stays-missing is the safe floor
+    and Step 2 in SKILL.md can still override with an explicit flag.
+    """
     low = text.lower()
+    # JSON keys and snake_case identifiers are field names, not policy.
+    low = re.sub(r'"[^"\n]{1,60}"\s*:', " ", low)
+    low = re.sub(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b", " ", low)
+    clauses = [c.strip() for c in re.split(r"[.!?。；;\n]+", low) if c.strip()]
+
+    def any_clause(pattern):
+        return [c for c in clauses if re.search(pattern, c)]
+
+    # --- imputation: negated policy wins; reporting mentions don't count.
+    neg_impute = any_clause(
+        r"\b(do not|don't|dont|never|not|no|without|avoid|refrain from)\b"
+        r"[^,;]{0,30}\b(imput\w*|fill\w*|replace\w*)\b"
+        r"|\bimput\w*\b[^,;]{0,25}\b(not allowed|not required|"
+        r"is prohibited|forbidden)\b"
+        r"|\bkeep\b[^,;]{0,25}\bmissing\b"
+        r"|\bmissing\b[^,;]{0,30}\b(kept|remain|stay|left as is)\b"
+        r"|\bleave\b[^,;]{0,20}\bmissing\b"
+        r"|(不要|不得|禁止|不允许|无需|不用|不进行|不做)[^，。,;]{0,8}"
+        r"(插补|填补|填充)|不(插补|填补|填充)"
+        r"|保留缺失|缺失(值)?保留")
+    pos_impute = []
+    for c in clauses:
+        if re.search(r"(报告|汇报|统计)[^，。,;]{0,12}(插补|填补|填充)"
+                     r"|(插补|填补|填充)(的)?(数量|个数|单元格数)", c) and \
+                not re.search(r"请|需要|应当|应该|进行|使用|采用", c):
+            continue  # reporting mention, not an instruction
+        if re.search(
+                r"\bimput(e|ing)\b"
+                r"|\bimputation\b[^,;]{0,25}\b(required|needed|requested|"
+                r"must|should)\b"
+                r"|\b(should|must|please|required to)\b[^,;]{0,25}"
+                r"\bimput\w*\b"
+                r"|\b(fill|replace)\b[^,;]{0,35}\bmissing\b"
+                r"|\bmissing\b[^,;]{0,35}\b(imputed|filled|replaced)\b"
+                r"|\b(mean|median|mode)\s+imputation\b"
+                r"|插补|填补|填充", c):
+            pos_impute.append(c)
     impute = "none"
-    if re.search(r"imput|fill (the )?missing|插补|填补缺失|均值填充|中位数填充", low):
-        impute = "mode" if re.search(r"mode|众数", low) else "median"
-    keep_dup = bool(re.search(
-        r"keep duplicates|duplicates are (legitimate|replicates)|"
-        r"保留重复|重复.*(合理|是重复测量)", low))
-    return impute, keep_dup
+    if pos_impute and not neg_impute:
+        joined = " ".join(pos_impute)
+        # Whole-word mode only ("model"/"modeling" is not the mode);
+        # if median/mean is also named, median wins for numeric columns.
+        if re.search(r"\bmode\b|众数", joined) and not re.search(
+                r"\b(median|mean)\b|中位数|均值", joined):
+            impute = "mode"
+        else:
+            impute = "median"
+
+    # --- duplicates: "do not keep" / explicit removal wins over "keep";
+    # "do not remove duplicates" is a keep instruction.
+    neg_keep = any_clause(
+        r"\b(do not|don't|dont|never|not)\b[^,;]{0,25}"
+        r"\b(keep|retain|preserve)\b[^,;]{0,20}\bduplicates?\b"
+        r"|(不要|不得|不)保留重复"
+        r"|(?<!不要)(?<!不得)(?<!不)(?<!勿)删除重复"
+        r"|(?<!不要)(?<!不)去除重复|重复行?删除"
+        r"|(?<!不要)(?<!不)去重"
+        r"|(?<!not )(?<!never )\\b(remove|delete|drop)\\b[^,;]{0,20}"
+        r"\\bduplicates?\\b")
+    neg_keep = [c for c in neg_keep if not re.search(
+        r"\b(not|never)\b[^,;]{0,20}\b(remove|delete|drop)\b|"
+        r"不要删除重复|不删(除)?重复|重复行?不(要)?删|"
+        r"重复行?不要删|不要去重", c)]
+    pos_keep = any_clause(
+        r"\b(keep|retain|preserve)\b[^,;]{0,20}\bduplicates?\b"
+        r"|\b(do not|don't|dont|never|not)\b[^,;]{0,25}"
+        r"\b(remove|delete|drop)\b[^,;]{0,20}\bduplicates?\b"
+        r"|\bduplicates?\b[^,;]{0,30}\b(legitimate|replicates?|valid|"
+        r"meaningful|kept|retained)\b"
+        r"|\bduplicates?\b[^,;]{0,30}\bnot\b[^,;]{0,15}"
+        r"\b(removed|deleted|dropped)\b"
+        r"|保留重复|不要删除重复|不删(除)?重复|重复行?不要删|不要去重"
+        r"|重复行?不(要)?删"
+        r"|重复[^，。,;]{0,12}(合理|重复测量|合法|有意义)")
+    # A clause that negates keeping is not a keep clause.
+    pos_keep = [c for c in pos_keep if c not in neg_keep or re.search(
+        r"do not (remove|delete|drop)|不要删除重复|不要去重", c)]
+    keep_dup = bool(pos_keep) and not neg_keep
+
+    # --- sentinel codes: only an explicit "these are real values"
+    # statement switches the sentinel rule off.
+    use_sentinel = not any_clause(
+        r"\bsentinel\w*\b[^,;]{0,35}\b(valid|real|legitimate|"
+        r"not missing)\b"
+        r"|\bdo not treat\b[^,;]{0,40}\bas missing\b"
+        r"|-\d+\s+(is|are)\s+(a\s+)?(real|valid|legitimate)\b"
+        r"|\bnegative values?\b[^,;]{0,25}\b(valid|real|legitimate)\b"
+        r"|哨兵[^，。,;]{0,15}(真实|有效|不是缺失)"
+        r"|不要把[^，。,;]{0,20}当[^，。,;]{0,8}缺失"
+        r"|-\d+\s*是(真实|有效)|-\d+\s*不是缺失"
+        r"|负数(是|为)(真实|有效)")
+    return impute, keep_dup, use_sentinel
 
 
 def run_pipeline(input_dir, out_dir):
@@ -895,12 +990,13 @@ def run_pipeline(input_dir, out_dir):
             raise ValueError(f"no data file found under {input_dir} "
                              "(looked recursively for csv/tsv/txt/json/"
                              "jsonl/xlsx/sqlite)")
-        impute, keep_dup = _policy_from_text(hint)
+        impute, keep_dup, use_sentinel = _policy_from_text(hint)
         impact, data_used, last_err = None, None, None
         for cand in candidates:
             try:
                 impact = run(cand, out_dir, case=case_path, impute=impute,
-                             keep_duplicates=keep_dup, hint=hint)
+                             keep_duplicates=keep_dup,
+                             use_sentinel=use_sentinel, hint=hint)
                 data_used = cand
                 if impact.get("status") != "no_data":
                     break
@@ -915,7 +1011,8 @@ def run_pipeline(input_dir, out_dir):
         checkpoints.append({"stage": "profile+clean", "data": data_used,
                             "rows_before": impact.get("rows_before"),
                             "rows_after": impact.get("rows_after"),
-                            "impute": impute, "keep_duplicates": keep_dup})
+                            "impute": impute, "keep_duplicates": keep_dup,
+                            "use_sentinel": use_sentinel})
         result = json.load(open(os.path.join(out_dir, "result.json"),
                                 encoding="utf-8"))
         here = os.path.dirname(os.path.abspath(__file__))
@@ -1198,6 +1295,38 @@ def self_test():
               and all(res12[k] is not None for k in
                       ("summary", "rows_after", "mystery_field")),
               str(res12))
+
+        # 13. v4: policy detection is negation/mention-aware. A contract
+        # field name or a reporting phrase is not an impute instruction,
+        # and "do not impute / 不要插补" must not invert.
+        for name, text, want in (
+                ("policy_negated_impute_en",
+                 "Do not impute missing values; keep missing as missing.",
+                 ("none", False, True)),
+                ("policy_negated_impute_cn", "不要插补缺失值，保留缺失。",
+                 ("none", False, True)),
+                ("policy_contract_field_not_instruction",
+                 '{"output_contract": {"fields": '
+                 '[{"name": "imputed_cells"}]}}', ("none", False, True)),
+                ("policy_reporting_mention",
+                 "Report how many cells were imputed.",
+                 ("none", False, True)),
+                ("policy_explicit_median",
+                 "Impute missing values with the median.",
+                 ("median", False, True)),
+                ("policy_mode_not_model",
+                 "Clean the data for modeling. Impute missing values.",
+                 ("median", False, True)),
+                ("policy_negated_keep_duplicates",
+                 "Do not keep duplicates; remove duplicate rows.",
+                 ("none", False, True)),
+                ("policy_keep_duplicates_cn", "不要删除重复行。",
+                 ("none", True, True)),
+                ("policy_sentinel_is_real",
+                 "-200 is a real value, do not treat it as missing.",
+                 ("none", False, False))):
+            check(name, _policy_from_text(text) == want,
+                  str(_policy_from_text(text)))
 
     total_note = "all" if not failures else f"failures={failures}"
     print(f"self-test: {total_note} checks behaved as expected")
